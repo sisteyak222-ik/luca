@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="hi-Latn">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jugnu Udaan</title>
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@800&display=swap" rel="stylesheet">
+<style>
+  :root { --page: #dfe3f3; }
+  @media (prefers-color-scheme: dark) { :root { color-scheme: dark; --page: #050816; } }
+  html, body { margin: 0; height: 100%; background: var(--page); }
+  body { display: flex; justify-content: center; align-items: center; }
+  canvas { width: min(100vw, calc(100vh * 9 / 16)); touch-action: none; user-select: none; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Jugnu Udaan game. Tap ya Space se udo."></canvas>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = 360, H = 640, GROUND = 570;
+const dpr = Math.min(window.devicePixelRatio || 1, 3);
+canvas.width = W * dpr;
+canvas.height = H * dpr;
+ctx.scale(dpr, dpr);
+
+// ===== Settings =====
+const LOSE_TEXT = 'madarchod!';
+const GRAVITY = 1300, FLAP = -380, MAX_FALL = 520;
+const SPEED = 140, GAP = 170, SPACING = 220;
+
+const rand = (a, b) => a + Math.random() * (b - a);
+const many = (n, make) => Array.from({ length: n }, make);
+const wrap = (x, pad) => ((x % (W + pad * 2)) + W + pad * 2) % (W + pad * 2) - pad;
+
+const stars = many(80, () => ({ x: rand(0, W), y: rand(0, 360), r: rand(0.4, 1.4), p: rand(0, 6) }));
+const farTrees = many(16, (_, i) => ({ x: i * 28 + rand(-8, 8), w: rand(5, 9), h: rand(120, 260) }));
+const nearTrees = many(9, (_, i) => ({ x: i * 50 + rand(-12, 12), w: rand(9, 14), h: rand(80, 190) }));
+const grass = many(110, () => ({ x: rand(0, W + 40), h: rand(6, 20), lean: rand(-7, 7) }));
+const pebbles = many(30, () => ({ x: rand(0, W + 40), y: rand(GROUND + 14, H), r: rand(2, 6) }));
+
+let jugnu, bamboos, sparks, score, state, shake, flash;
+let best = 0, scroll = 0, overAt = 0, flapAt = -1000, nextCricket = 0;
+
+function reset() {
+  jugnu = { x: 90, y: 300, v: 0, r: 12, angle: 0 };
+  bamboos = [];
+  sparks = [];
+  score = 0;
+  shake = 0;
+  flash = 0;
+  state = 'start';
+}
+
+// ===== Sound =====
+let audio, noise;
+function initAudio() {
+  if (audio) { audio.resume(); return; }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  audio = new AC();
+  noise = audio.createBuffer(1, audio.sampleRate, audio.sampleRate);
+  const data = noise.getChannelData(0);
+  for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+}
+function tone(freq, dur, { type = 'sine', vol = 0.12, delay = 0, to = freq } = {}) {
+  if (!audio) return;
+  const t = audio.currentTime + delay;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(freq, t);
+  o.frequency.exponentialRampToValueAtTime(to, t + dur);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(audio.destination);
+  o.start(t);
+  o.stop(t + dur);
+}
+function whoosh(freq, dur, vol) {
+  if (!audio) return;
+  const t = audio.currentTime;
+  const s = audio.createBufferSource(), f = audio.createBiquadFilter(), g = audio.createGain();
+  s.buffer = noise;
+  f.frequency.value = freq;
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  s.connect(f).connect(g).connect(audio.destination);
+  s.start(t);
+  s.stop(t + dur);
+}
+function laughSound() {
+  for (let i = 0; i < 6; i++)
+    tone(430 - i * 28, 0.11, { type: 'sawtooth', vol: 0.1, delay: 0.1 + i * 0.15, to: 300 - i * 24 });
+}
+function cricket() {
+  for (let i = 0; i < 4; i++) tone(4200, 0.03, { vol: 0.012, delay: i * 0.06 });
+}
+
+// ===== Controls =====
+function tap() {
+  initAudio();
+  if (state === 'crash') return;
+  if (state === 'over') {
+    if (performance.now() - overAt > 800) reset();
+    return;
+  }
+  state = 'play';
+  jugnu.v = FLAP;
+  flapAt = performance.now();
+  whoosh(900, 0.12, 0.25);
+}
+canvas.addEventListener('pointerdown', e => { e.preventDefault(); tap(); });
+addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'ArrowUp') {
+    e.preventDefault();
+    if (!e.repeat) tap();
+  }
+});
+
+// ===== Game logic =====
+function crash() {
+  state = 'crash';
+  shake = 1;
+  flash = 1;
+  jugnu.v = -220;
+  for (let i = 0; i < 30; i++)
+    sparks.push({ x: jugnu.x, y: jugnu.y, vx: rand(-170, 170), vy: rand(-170, 170), life: 1 });
+  whoosh(500, 0.35, 0.7);
+  tone(160, 0.3, { type: 'square', to: 50 });
+}
+
+function finish() {
+  state = 'over';
+  overAt = performance.now();
+  best = Math.max(best, score);
+  laughSound();
+}
+
+function update(dt) {
+  shake = Math.max(0, shake - dt * 2.5);
+  flash = Math.max(0, flash - dt * 4);
+  for (const s of sparks) { s.x += s.vx * dt; s.y += s.vy * dt; s.life -= dt * 1.4; }
+  sparks = sparks.filter(s => s.life > 0);
+
+  if (state === 'start' || state === 'play') {
+    scroll += SPEED * dt;
+    if (Math.random() < dt * 18)
+      sparks.push({ x: jugnu.x - 12, y: jugnu.y + 4, vx: -90, vy: rand(-14, 14), life: 0.6 });
+  }
+  if (state === 'start' || state === 'over') return;
+
+  jugnu.v = Math.min(jugnu.v + GRAVITY * dt, MAX_FALL);
+  jugnu.y += jugnu.v * dt;
+
+  if (state === 'crash') {
+    jugnu.angle += dt * 9;
+    if (jugnu.y >= GROUND - jugnu.r && jugnu.v > 0) {
+      jugnu.y = GROUND - jugnu.r;
+      finish();
+    }
+    return;
+  }
+
+  const tilt = Math.max(-0.45, Math.min(1, jugnu.v / 500));
+  jugnu.angle += (tilt - jugnu.angle) * Math.min(1, dt * 10);
+  if (jugnu.y < jugnu.r) { jugnu.y = jugnu.r; jugnu.v = 0; }
+
+  const last = bamboos[bamboos.length - 1];
+  if (!last || last.x < W - SPACING)
+    bamboos.push({ x: W + 30, w: 46, top: rand(70, GROUND - GAP - 70), passed: false });
+
+  for (const b of bamboos) {
+    b.x -= SPEED * dt;
+    if (!b.passed && b.x + b.w < jugnu.x) {
+      b.passed = true;
+      score++;
+      tone(880, 0.1);
+      tone(1320, 0.18, { delay: 0.08 });
+    }
+    const hitX = jugnu.x + jugnu.r > b.x && jugnu.x - jugnu.r < b.x + b.w;
+    const hitY = jugnu.y - jugnu.r < b.top || jugnu.y + jugnu.r > b.top + GAP;
+    if (hitX && hitY) return crash();
+  }
+  bamboos = bamboos.filter(b => b.x + b.w > -40);
+
+  if (jugnu.y + jugnu.r > GROUND) {
+    jugnu.y = GROUND - jugnu.r;
+    crash();
+  }
+}
+
+// ===== Drawing =====
+function oval(x, y, rx, ry, angle, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.ellipse(x, y, rx, ry, angle, 0, Math.PI * 2);
+  ctx.fill();
+}
+const circle = (x, y, r, color) => oval(x, y, r, r, 0, color);
+
+function glow(x, y, r, rgb, alpha) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, `rgba(${rgb},${alpha})`);
+  g.addColorStop(1, `rgba(${rgb},0)`);
+  circle(x, y, r, g);
+}
+
+function shade(x0, y0, x1, y1, ...colors) {
+  const g = ctx.createLinearGradient(x0, y0, x1, y1);
+  colors.forEach((c, i) => g.addColorStop(i / (colors.length - 1), c));
+  return g;
+}
+
+function leaf(x, y, len, angle, color) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.quadraticCurveTo(len * 0.4, -len * 0.22, len, 0);
+  ctx.quadraticCurveTo(len * 0.4, len * 0.22, 0, 0);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawForest(trees, factor, color) {
+  for (const tr of trees) {
+    const x = wrap(tr.x - scroll * factor, 45);
+    const y = GROUND - tr.h;
+    ctx.fillStyle = color;
+    ctx.fillRect(x, y, tr.w, tr.h);
+    leaf(x + tr.w / 2, y + 4, 34, -0.5, color);
+    leaf(x + tr.w / 2, y + 6, 30, 3.6, color);
+    leaf(x + tr.w / 2, y + 45, 32, 0.3, color);
+  }
+}
+
+function drawBackground(t) {
+  ctx.fillStyle = shade(0, 0, 0, GROUND, '#050816', '#151d47', '#4d4f80');
+  ctx.fillRect(0, 0, W, H);
+  for (const s of stars) {
+    ctx.globalAlpha = 0.6 + 0.4 * Math.sin(t / 600 + s.p);
+    circle(s.x, s.y, s.r, '#dfe4ff');
+  }
+  ctx.globalAlpha = 1;
+  glow(280, 130, 95, '244,239,201', 0.35);
+  circle(280, 130, 30, '#f4efc9');
+  circle(270, 122, 6, 'rgba(150,140,110,0.3)');
+  circle(290, 141, 9, 'rgba(150,140,110,0.25)');
+  circle(288, 115, 4, 'rgba(150,140,110,0.3)');
+  drawForest(farTrees, 0.15, '#222c55');
+  ctx.fillStyle = shade(0, 400, 0, GROUND, 'rgba(140,160,210,0)', 'rgba(140,160,210,0.22)');
+  ctx.fillRect(0, 400, W, GROUND - 400);
+  drawForest(nearTrees, 0.4, '#101c32');
+}
+
+function drawBamboo(x, y, h, fromBottom) {
+  const w = 46;
+  ctx.fillStyle = shade(x, 0, x + w, 0, '#1e3d24', '#9cc864', '#5d8f3f', '#132a19');
+  ctx.fillRect(x, y, w, h);
+  for (let d = 2; d < h - 8; d += 56) {
+    const ny = fromBottom ? y + d : y + h - d - 7;
+    ctx.fillStyle = '#263f1d';
+    ctx.fillRect(x - 3, ny, w + 6, 5);
+    ctx.fillStyle = '#c9dc90';
+    ctx.fillRect(x - 3, ny + 5, w + 6, 2);
+  }
+}
+
+function drawJugnu(t) {
+  const pulse = 0.75 + 0.25 * Math.sin(t / 160);
+  const flutter = t - flapAt < 250 ? 0.9 : 0.4;
+  ctx.save();
+  ctx.translate(jugnu.x, jugnu.y);
+  ctx.rotate(jugnu.angle);
+  glow(-11, 3, 52, '214,255,107', 0.6 * pulse);
+
+  ctx.strokeStyle = '#1d1210';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  for (const lx of [-1, 4, 9]) { ctx.moveTo(lx, 5); ctx.lineTo(lx - 2, 11); ctx.lineTo(lx - 6, 14); }
+  ctx.moveTo(13, -8); ctx.quadraticCurveTo(16, -18, 23, -17);
+  ctx.moveTo(16, -6); ctx.quadraticCurveTo(22, -12, 27, -8);
+  ctx.stroke();
+
+  oval(-9, 3, 11, 8, -0.2, shade(-20, 0, 0, 0, '#fbffd0', '#d6ff4d', '#8ea82c'));
+  ctx.strokeStyle = 'rgba(80,100,20,0.6)';
+  for (const sx of [-13, -8]) {
+    ctx.beginPath(); ctx.moveTo(sx, -3); ctx.quadraticCurveTo(sx - 3, 3, sx, 10); ctx.stroke();
+  }
+  oval(3, 0, 10, 8, 0, shade(0, -8, 0, 8, '#b5835a', '#5a372a', '#241511'));
+  circle(12, -3, 6.5, '#2a1a16');
+  circle(14, -4, 3.2, '#050505');
+  circle(15, -5, 1.1, '#ffffff');
+
+  for (const [dx, lean, alpha] of [[3, -0.3, 0.4], [-2, -0.8, 0.75]]) {
+    ctx.save();
+    ctx.translate(dx, -5);
+    ctx.rotate(lean + Math.sin(t / 24) * flutter);
+    oval(0, -11, 5.5, 13, 0, `rgba(215,232,255,${alpha})`);
+    ctx.strokeStyle = 'rgba(120,140,190,0.7)';
+    ctx.lineWidth = 0.7;
+    ctx.beginPath();
+    ctx.moveTo(0, 0); ctx.lineTo(0, -21);
+    ctx.moveTo(0, -8); ctx.lineTo(4, -16);
+    ctx.stroke();
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawGround() {
+  ctx.fillStyle = shade(0, GROUND, 0, H, '#31452a', '#241d14', '#0d0b08');
+  ctx.fillRect(0, GROUND, W, H - GROUND);
+  for (const p of pebbles) oval(wrap(p.x - scroll, 20), p.y, p.r, p.r * 0.6, 0, '#3d352a');
+  ctx.strokeStyle = '#5f8a45';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  for (const g of grass) {
+    const x = wrap(g.x - scroll, 20);
+    ctx.moveTo(x, GROUND + 4);
+    ctx.quadraticCurveTo(x, GROUND - g.h * 0.5, x + g.lean, GROUND - g.h);
+  }
+  ctx.stroke();
+}
+
+function text(str, x, y, size, color = '#f4efc9') {
+  ctx.font = `800 ${size}px "Baloo 2", system-ui, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = size / 6;
+  ctx.strokeStyle = 'rgba(5,8,20,0.85)';
+  ctx.strokeText(str, x, y);
+  ctx.fillStyle = color;
+  ctx.fillText(str, x, y);
+}
+
+// ===== Main loop =====
+let previous = performance.now();
+function loop(t) {
+  const dt = Math.max(0, Math.min((t - previous) / 1000, 0.033));
+  previous = t;
+  update(dt);
+  if (state === 'start') jugnu.y = 300 + Math.sin(t / 300) * 7;
+  if (audio && t > nextCricket) { cricket(); nextCricket = t + rand(1500, 3500); }
+
+  ctx.fillStyle = '#050816';
+  ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  ctx.translate(rand(-9, 9) * shake, rand(-9, 9) * shake);
+  drawBackground(t);
+  for (const b of bamboos) {
+    const bottom = b.top + GAP;
+    const sway = Math.sin(t / 700 + b.x / 60) * 0.12;
+    drawBamboo(b.x, 0, b.top, false);
+    drawBamboo(b.x, bottom, GROUND - bottom, true);
+    leaf(b.x + b.w, b.top - 58, 32, -0.4 + sway, '#6da84c');
+    leaf(b.x, b.top - 58, 26, 3.5 + sway, '#4b8040');
+    leaf(b.x + b.w, bottom + 60, 32, -0.5 + sway, '#6da84c');
+    leaf(b.x, bottom + 60, 26, 3.6 + sway, '#4b8040');
+  }
+  drawGround();
+  for (const s of sparks) glow(s.x, s.y, 6, '214,255,107', Math.max(0, s.life));
+  drawJugnu(t);
+  ctx.restore();
+
+  if (flash > 0) {
+    ctx.fillStyle = `rgba(255,255,255,${flash * 0.7})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  if (state === 'start') {
+    text('Jugnu Udaan', W / 2, 200, 46);
+    text('Udne ke liye tap karo ya Space dabao', W / 2, 400, 18);
+  } else if (state !== 'over') {
+    text(score, W / 2, 80, 54);
+  } else {
+    ctx.fillStyle = 'rgba(4,6,18,0.6)';
+    ctx.fillRect(0, 0, W, H);
+    const pop = Math.min(1, (performance.now() - overAt) / 250);
+    ctx.save();
+    ctx.translate(W / 2, 240);
+    ctx.rotate(Math.sin(t / 110) * 0.07);
+    ctx.scale(pop, pop);
+    text(LOSE_TEXT, 0, 0, 44, '#ffcf4a');
+    ctx.restore();
+    text(`Score: ${score}   Best: ${best}`, W / 2, 320, 24);
+    text('Dobara khelne ke liye tap karo Bhosdike', W / 2, 420, 18);
+  }
+  ctx.save();
+  ctx.globalAlpha = 0.65;
+  ctx.font = '700 11px "Baloo 2", system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#f4efc9';
+  ctx.fillText('Made by Isteyak', W / 2, H - 8);
+  ctx.restore();
+  requestAnimationFrame(loop);
+}
+
+reset();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
